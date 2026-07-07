@@ -45,7 +45,10 @@ public static class ServiceCollectionExtensions
             // Self-correction is added before function invocation so it ends up
             // the outer wrapper around the whole tool loop (see
             // ChatClientBuilderExtensions.UseAgentQLSelfCorrection).
+            // ConfigureOptions fills MaxOutputTokens only when the caller's
+            // per-request ChatOptions left it unset.
             return new ChatClientBuilder(innerClient)
+                .ConfigureOptions(chat => chat.MaxOutputTokens ??= options.MaxOutputTokens)
                 .UseAgentQLSelfCorrection(selfCorrectionOptions)
                 .UseFunctionInvocation()
                 .Build();
@@ -65,7 +68,14 @@ public static class ServiceCollectionExtensions
 
     private static IChatClient CreateAnthropicClient(AgentQLChatOptions options)
     {
-        var client = new AnthropicClient { ApiKey = options.ApiKey };
+        // Only override BaseUrl when explicitly configured — the SDK's own
+        // default base address differs from GetEndpoint()'s OpenAI-style
+        // default, so falling back to GetEndpoint() here would break the
+        // out-of-the-box Anthropic setup.
+        var client = string.IsNullOrEmpty(options.Endpoint)
+            ? new AnthropicClient { ApiKey = options.ApiKey }
+            : new AnthropicClient { ApiKey = options.ApiKey, BaseUrl = options.Endpoint };
+
         return client.AsIChatClient(options.ModelName);
     }
 }
