@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 
 namespace Equibles.AgentQL.EntityFrameworkCore.Query.ReadOnly;
@@ -21,4 +22,11 @@ internal interface IReadOnlySessionEnforcer
     // DBMS — the executor logs this message once so operators see what is
     // and is not guaranteed, and what to do about it.
     string Limitation => null;
+
+    // Isolation level for the executor's wrapper transaction in ReadOnly
+    // mode; null means the provider default. SQLite must override this:
+    // Microsoft.Data.Sqlite maps the default (Serializable) to BEGIN
+    // IMMEDIATE, which acquires a write lock that PRAGMA query_only itself
+    // refuses — ReadUncommitted maps to a plain deferred BEGIN instead.
+    IsolationLevel? ReadOnlyIsolationLevel => null;
 }

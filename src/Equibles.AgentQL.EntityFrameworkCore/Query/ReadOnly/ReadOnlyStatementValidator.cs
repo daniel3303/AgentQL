@@ -17,7 +17,10 @@ namespace Equibles.AgentQL.EntityFrameworkCore.Query.ReadOnly;
 //
 // CTE bodies are validated recursively — `WITH x AS (INSERT INTO ...)
 // SELECT * FROM x` is rejected because PG's writable CTEs would otherwise
-// be a trivial bypass.
+// be a trivial bypass. Parenthesized query heads (`(SELECT ...)`, alone or
+// combined via UNION / INTERSECT / EXCEPT) are unwrapped and validated the
+// same way; a statement whose shape cannot be read is rejected, never
+// waved through.
 internal static class ReadOnlyStatementValidator
 {
     private static readonly HashSet<string> AllowedReadVerbs = new(StringComparer.OrdinalIgnoreCase)
@@ -25,6 +28,34 @@ internal static class ReadOnlyStatementValidator
         "SELECT",
         "VALUES",
         "TABLE",
+    };
+
+    // Set operations that may combine a parenthesized query head with a
+    // right-hand side, which is then validated as its own statement.
+    private static readonly HashSet<string> SetOperationKeywords = new(
+        StringComparer.OrdinalIgnoreCase
+    )
+    {
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "MINUS",
+    };
+
+    // Clauses that may legally trail a parenthesized query head (ORDER BY /
+    // LIMIT / OFFSET / FETCH / FOR ...). Everything after them is
+    // expression-level content — the same trust level as the tail of a plain
+    // SELECT statement, which the whitelist never inspects either: an
+    // expression position cannot hold a DML/DDL statement in any dialect.
+    private static readonly HashSet<string> TrailingClauseKeywords = new(
+        StringComparer.OrdinalIgnoreCase
+    )
+    {
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "FOR",
     };
 
     // Returns null when the SQL is acceptable; otherwise a human-readable
@@ -38,7 +69,7 @@ internal static class ReadOnlyStatementValidator
 
         foreach (var statement in SplitStatements(sanitizedSql))
         {
-            var violation = ValidateStatement(statement);
+            var violation = ValidateStatement(statement, depth: 0);
             if (violation != null)
                 return violation;
         }
@@ -46,11 +77,44 @@ internal static class ReadOnlyStatementValidator
         return null;
     }
 
-    private static string ValidateStatement(string statement)
+    // Every recursive hop (paren unwrap, set-operation tail, CTE body, WITH
+    // outer body) increments depth. The cap bounds stack usage: without it a
+    // MaxSqlLength-sized run of nested parens recurses thousands of frames
+    // deep and a StackOverflowException kills the process uncatchably. No
+    // legitimate read query nests query heads anywhere near this deep.
+    private const int MaxNestingDepth = 64;
+
+    private static string ValidateStatement(string statement, int depth)
     {
-        var verb = ReadIdentifier(statement, 0, out var afterVerb);
+        if (depth > MaxNestingDepth)
+            return "Statement is nested too deeply";
+
+        var pos = SkipWhitespace(statement, 0);
+        if (pos >= statement.Length)
+            return "Statement is empty";
+
+        // A parenthesized head — `(SELECT ...)`, optionally followed by a set
+        // operation or a trailing clause — hides its verb inside the parens.
+        // Unwrap and validate the inner statement recursively, then vet what
+        // follows the closing paren. Waving these through unread would be a
+        // fail-open hole in the whitelist.
+        if (statement[pos] == '(')
+        {
+            var end = SkipBalancedParens(statement, pos);
+            if (end - pos < 2 || statement[end - 1] != ')')
+                return "Statement has an unterminated parenthesized query";
+
+            var inner = statement.Substring(pos + 1, end - pos - 2);
+            var violation = ValidateStatement(inner, depth + 1);
+            if (violation != null)
+                return violation;
+
+            return ValidateParenthesizedTail(statement, end, depth + 1);
+        }
+
+        var verb = ReadIdentifier(statement, pos, out var afterVerb);
         if (verb == null)
-            return null;
+            return $"Statement starting with '{statement[pos]}' is not permitted in ReadOnly mode";
 
         if (AllowedReadVerbs.Contains(verb))
             return null;
@@ -58,12 +122,51 @@ internal static class ReadOnlyStatementValidator
         if (!verb.Equals("WITH", StringComparison.OrdinalIgnoreCase))
             return $"Statement '{verb.ToUpperInvariant()}' is not permitted in ReadOnly mode";
 
-        return ValidateWithStatement(statement, afterVerb);
+        return ValidateWithStatement(statement, afterVerb, depth);
+    }
+
+    // Validates what follows a parenthesized query head. Only two
+    // continuations are read-shaped: a set operation whose right-hand side is
+    // validated as its own statement, or a trailing clause keyword. Anything
+    // else is rejected.
+    private static string ValidateParenthesizedTail(string sql, int pos, int depth)
+    {
+        if (depth > MaxNestingDepth)
+            return "Statement is nested too deeply";
+
+        pos = SkipWhitespace(sql, pos);
+        if (pos >= sql.Length)
+            return null;
+
+        var keyword = ReadIdentifier(sql, pos, out var afterKeyword);
+        if (keyword == null)
+            return "Statement content after a parenthesized query is not permitted in ReadOnly mode";
+
+        if (SetOperationKeywords.Contains(keyword))
+        {
+            pos = afterKeyword;
+            var modifier = ReadIdentifier(sql, pos, out var afterModifier);
+            if (
+                modifier != null
+                && (
+                    modifier.Equals("ALL", StringComparison.OrdinalIgnoreCase)
+                    || modifier.Equals("DISTINCT", StringComparison.OrdinalIgnoreCase)
+                )
+            )
+                pos = afterModifier;
+
+            return ValidateStatement(sql.Substring(pos), depth + 1);
+        }
+
+        if (TrailingClauseKeywords.Contains(keyword))
+            return null;
+
+        return $"'{keyword.ToUpperInvariant()}' after a parenthesized query is not permitted in ReadOnly mode";
     }
 
     // Walks the CTE definitions of a WITH-led statement, recursively
     // validating each CTE body, then validates the outer body verb.
-    private static string ValidateWithStatement(string sql, int pos)
+    private static string ValidateWithStatement(string sql, int pos, int depth)
     {
         var maybeRecursive = ReadIdentifier(sql, pos, out var afterMaybe);
         if (
@@ -113,10 +216,13 @@ internal static class ReadOnlyStatementValidator
                 return "WITH statement is malformed";
 
             // Recursively validate the CTE body as its own statement, then
-            // skip past the parens to continue the walk.
+            // skip past the parens to continue the walk. An unterminated body
+            // paren is malformed, not something to guess at.
             var bodyEnd = SkipBalancedParens(sql, pos);
+            if (bodyEnd - pos < 2 || sql[bodyEnd - 1] != ')')
+                return "WITH statement is malformed";
             var bodyInner = sql.Substring(pos + 1, bodyEnd - pos - 2);
-            var nestedViolation = ValidateStatement(bodyInner);
+            var nestedViolation = ValidateStatement(bodyInner, depth + 1);
             if (nestedViolation != null)
                 return nestedViolation;
             pos = bodyEnd;
@@ -130,16 +236,13 @@ internal static class ReadOnlyStatementValidator
             break;
         }
 
-        var outerVerb = ReadIdentifier(sql, pos, out _);
-        if (outerVerb == null)
+        var body = sql.Substring(pos);
+        if (string.IsNullOrWhiteSpace(body))
             return "WITH statement has no body";
-        if (
-            outerVerb.Equals("WITH", StringComparison.OrdinalIgnoreCase)
-            || AllowedReadVerbs.Contains(outerVerb)
-        )
-            return ValidateStatement(sql.Substring(pos));
 
-        return $"WITH ... {outerVerb.ToUpperInvariant()} is not permitted in ReadOnly mode";
+        // The outer body is validated as its own statement — it may itself be
+        // a WITH, an allowed read verb, or a parenthesized query.
+        return ValidateStatement(body, depth + 1);
     }
 
     // Splits the SQL into statements on top-level ';'. Quoted runs are

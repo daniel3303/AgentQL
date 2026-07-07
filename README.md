@@ -132,7 +132,7 @@ Passed via `configureAgentQL` when calling `AddAgentQL` or `AddAgentQLChat`:
 
 With `ReadOnly = true` the executor applies three layers of defense:
 
-1. **Statement whitelist (provider-agnostic).** Before the connection is opened, the SQL is parsed and any statement that is not a `SELECT`, `VALUES`, `TABLE`, or `WITH` with a read-shaped body (CTEs validated recursively) is silently neutralized — the result returns `Success=true` with empty data, the write never reaches the database. Every DML, DDL, transaction-control, permission, session-settings, anonymous-block, and stored-procedure call is refused at this layer.
+1. **Statement whitelist (provider-agnostic).** Before the connection is opened, the SQL is parsed and any statement that is not a `SELECT`, `VALUES`, `TABLE`, or `WITH` with a read-shaped body (CTEs validated recursively) is silently neutralized — the result returns `Success=true` with empty data, the write never reaches the database. Parenthesized query heads (`(SELECT ...)`, alone or combined via `UNION`/`INTERSECT`/`EXCEPT`) are unwrapped and validated the same way, and any statement whose shape cannot be read is rejected rather than assumed harmless. Every DML, DDL, transaction-control, permission, session-settings, anonymous-block, and stored-procedure call is refused at this layer.
 2. **DBMS session read-only (where the provider supports it).** The connection's session is flipped to read-only so the database itself refuses any write that did somehow get past the whitelist — including writes attempted under an implicit autocommit transaction after an embedded `COMMIT`.
 3. **End-of-query rollback.** The executor's transaction rolls back at the end of every query regardless of outcome.
 
@@ -249,6 +249,8 @@ Each level overrides the one above it:
 3. **Property-level** — `Property().Include()` / `.Exclude()`, `[AgentQLProperty]`, or `[AgentQLIgnore]`
 
 Primary keys and discriminator columns are always included regardless of configuration.
+
+> **Exclusion is schema hiding, not access control.** Include/exclude only affects the schema description shown to the model — the query executor does not parse or block SQL that references excluded tables or columns. A model that guesses (or is prompt-injected into trying) `SELECT "Ssn" FROM "Customers"` will get real data back, and database error messages returned to the model can confirm that hidden columns exist. Treat exclusion as a token-budget and relevance tool; protect genuinely sensitive data at the database itself — column grants, views, or the least-privileged principal described under **ReadOnly mode**.
 
 ## AI Providers
 

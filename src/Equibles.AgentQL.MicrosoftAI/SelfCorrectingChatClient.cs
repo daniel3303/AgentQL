@@ -212,10 +212,15 @@ public class SelfCorrectingChatClient : DelegatingChatClient
     private static string ExtractQuestion(IEnumerable<ChatMessage> messages)
     {
         // Skip any reminder this guard injected on a prior (replayed) turn so the
-        // restated question is the real user question, not a reminder.
+        // restated question is the real user question, not a reminder. Injected
+        // reminders always start with the tag (see BuildReminder), so a genuine
+        // user question that merely mentions the tag is not skipped.
         return messages
             .Where(m => m.Role == ChatRole.User)
             .Select(m => m.Text)
-            .LastOrDefault(text => text != null && !text.Contains("<system-reminder>"));
+            .LastOrDefault(text =>
+                text != null
+                && !text.TrimStart().StartsWith("<system-reminder>", StringComparison.Ordinal)
+            );
     }
 }

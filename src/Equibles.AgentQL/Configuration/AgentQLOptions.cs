@@ -14,6 +14,12 @@ public class AgentQLOptions
 
     internal Dictionary<Type, EntityConfiguration> EntityConfigurations { get; } = new();
 
+    // The generated schema description depends only on the EF model and this
+    // options instance, so the cache shares the options' lifetime (a singleton
+    // in DI) instead of the scoped SchemaProvider's — one model walk per
+    // application, not per request scope.
+    internal SchemaDescriptionCache SchemaCache { get; } = new();
+
     public EntityConfiguration Entity<T>()
         where T : class
     {

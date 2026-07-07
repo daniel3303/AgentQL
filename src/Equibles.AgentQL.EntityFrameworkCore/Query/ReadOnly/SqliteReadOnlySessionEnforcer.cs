@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 
 namespace Equibles.AgentQL.EntityFrameworkCore.Query.ReadOnly;
@@ -22,6 +23,13 @@ internal sealed class SqliteReadOnlySessionEnforcer : IReadOnlySessionEnforcer
     private const int SqliteReadOnlyPrimaryErrorCode = 8;
 
     private SqliteReadOnlySessionEnforcer() { }
+
+    // Microsoft.Data.Sqlite maps Serializable (its default) to BEGIN
+    // IMMEDIATE, which acquires a write lock — refused once query_only is
+    // set. ReadUncommitted maps to a plain deferred BEGIN, which is what a
+    // read-only wrapper transaction needs; without a shared cache it has no
+    // dirty-read semantics on SQLite.
+    public IsolationLevel? ReadOnlyIsolationLevel => IsolationLevel.ReadUncommitted;
 
     public Task Apply(DbConnection connection) => Execute(connection, "PRAGMA query_only = 1");
 

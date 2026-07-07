@@ -1,6 +1,11 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <!-- Promotes transitive packages listed below to the pinned version —
+         needed to lift SQLitePCLRaw above the vulnerable 2.1.11 that
+         Microsoft.EntityFrameworkCore.Sqlite 10.0.8 brings in
+         (GHSA-2m69-gcr7-jv3q, NU1903 fails the lint build). -->
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <!-- Production dependencies -->
@@ -11,6 +16,7 @@
     <PackageVersion Include="Microsoft.Extensions.AI.OpenAI" Version="10.6.0" />
     <PackageVersion Include="Anthropic" Version="12.26.0" />
     <PackageVersion Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
   </ItemGroup>
 
   <!-- Test dependencies -->

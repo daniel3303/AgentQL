@@ -63,6 +63,15 @@ public class QueryExecutorReadOnlyStatementWhitelistTests : IntegrationTestBase
     )]
     [InlineData("WITH x AS (UPDATE \"Customers\" SET \"Name\" = 'M' RETURNING *) SELECT * FROM x")]
     [InlineData("WITH x AS (DELETE FROM \"Customers\" RETURNING *) SELECT * FROM x")]
+    // Parenthesized heads must be unwrapped and validated, not waved through
+    // because no verb is readable at position zero.
+    [InlineData("(INSERT INTO \"Customers\" (\"Name\", \"Tier\") VALUES ('M', 0))")]
+    [InlineData(
+        "(WITH x AS (INSERT INTO \"Customers\" (\"Name\", \"Tier\") VALUES ('M', 0) RETURNING *) SELECT * FROM x)"
+    )]
+    [InlineData(
+        "(SELECT 1) UNION (INSERT INTO \"Customers\" (\"Name\", \"Tier\") VALUES ('M', 0) RETURNING 1)"
+    )]
     public async Task Execute_ReadOnlyForbiddenStatement_NeutralizedAndDoesNotExecute(string sql)
     {
         await using var executorContext = Fixture.CreateContext();
@@ -108,6 +117,13 @@ public class QueryExecutorReadOnlyStatementWhitelistTests : IntegrationTestBase
     // accepted even when its data mentions a forbidden keyword.
     [InlineData("SELECT 'please UPDATE your settings' AS message")]
     [InlineData("SELECT \"Name\" AS \"UPDATE_TIME\" FROM \"Customers\"")]
+    // Parenthesized read shapes are valid PostgreSQL and must survive the
+    // unwrap-and-validate path.
+    [InlineData("(SELECT 1 AS x)")]
+    [InlineData("((SELECT 1 AS x))")]
+    [InlineData("(SELECT 1 AS x) UNION ALL (SELECT 2)")]
+    [InlineData("(SELECT 1 AS x) ORDER BY 1 LIMIT 1")]
+    [InlineData("(WITH y AS (SELECT 1 AS a) SELECT * FROM y)")]
     public async Task Execute_ReadOnlyAllowedStatement_Succeeds(string sql)
     {
         await using var executorContext = Fixture.CreateContext();
@@ -147,5 +163,24 @@ public class QueryExecutorReadOnlyStatementWhitelistTests : IntegrationTestBase
         result.Data.Should().NotBeEmpty();
         // Seed has two Lisbon bookings and one Tokyo booking.
         Convert.ToInt32(result.Data![0]["BookingCount"]).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Execute_ParenthesizedSelect_ExecutesAndReturnsRows_NotNeutralized()
+    {
+        // A neutralized statement also returns Success=true with empty data —
+        // this proves a parenthesized head actually reaches the database and
+        // returns a row rather than being silently rejected.
+        await using var context = Fixture.CreateContext();
+        var executor = new QueryExecutor<TravelTestDbContext>(
+            context,
+            new AgentQLOptions { ReadOnly = true },
+            NullLogger<QueryExecutor<TravelTestDbContext>>.Instance
+        );
+
+        var result = await executor.Execute("(SELECT COUNT(*) AS c FROM \"Customers\")");
+
+        result.Success.Should().BeTrue(result.ErrorMessage);
+        result.Data.Should().HaveCount(1);
     }
 }

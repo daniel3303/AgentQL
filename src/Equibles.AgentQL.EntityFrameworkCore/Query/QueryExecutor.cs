@@ -68,10 +68,6 @@ public class QueryExecutor<TContext> : IQueryExecutor
                 }
             }
 
-            var isolationLevel = _options.ReadOnly
-                ? IsolationLevel.ReadUncommitted
-                : IsolationLevel.ReadCommitted;
-
             var enforcer = _options.ReadOnly
                 ? ReadOnlySessionEnforcerFactory.Resolve(_context.Database.ProviderName)
                 : NullReadOnlySessionEnforcer.Instance;
@@ -96,9 +92,16 @@ public class QueryExecutor<TContext> : IQueryExecutor
 
                 try
                 {
-                    await using var transaction = await _context.Database.BeginTransactionAsync(
-                        isolationLevel
-                    );
+                    // Provider-default isolation (ReadCommitted on PostgreSQL /
+                    // SQL Server) unless the ReadOnly enforcer needs a
+                    // specific level (SQLite). ReadUncommitted — formerly used
+                    // for all ReadOnly queries — allows dirty reads on SQL
+                    // Server: uncommitted data that may be rolled back, which
+                    // the LLM would then present as fact.
+                    var isolationLevel = _options.ReadOnly ? enforcer.ReadOnlyIsolationLevel : null;
+                    await using var transaction = isolationLevel.HasValue
+                        ? await _context.Database.BeginTransactionAsync(isolationLevel.Value)
+                        : await _context.Database.BeginTransactionAsync();
 
                     try
                     {

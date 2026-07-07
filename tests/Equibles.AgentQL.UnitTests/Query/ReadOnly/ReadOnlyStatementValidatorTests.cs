@@ -221,11 +221,110 @@ public class ReadOnlyStatementValidatorTests
     [InlineData("WITH x")]
     [InlineData("WITH x AS")]
     [InlineData("WITH x AS (SELECT 1)")]
+    // Unterminated body parens must be reported as malformed, not crash the
+    // CTE walker with a negative-length substring.
+    [InlineData("WITH x AS (")]
+    [InlineData("WITH x AS (SELECT 1")]
     public void Validate_MalformedWith_ReturnsViolation(string sql)
     {
         // Each of these is missing either a CTE name, the AS keyword, the
         // CTE body parens, or the outer body — the validator refuses to
         // guess and treats them as malformed.
         ReadOnlyStatementValidator.Validate(sql).Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData("(SELECT 1)")]
+    [InlineData("((SELECT 1))")]
+    [InlineData("(SELECT 1) UNION SELECT 2")]
+    [InlineData("(SELECT 1) UNION ALL (SELECT 2)")]
+    [InlineData("(SELECT 1) UNION DISTINCT (SELECT 2)")]
+    [InlineData("(SELECT 1) INTERSECT (SELECT 2)")]
+    [InlineData("(SELECT 1) EXCEPT (SELECT 2)")]
+    [InlineData("(SELECT 1) UNION (SELECT 2) UNION (SELECT 3)")]
+    [InlineData("(SELECT 1 AS a) ORDER BY a")]
+    [InlineData("(SELECT 1 AS a) LIMIT 1")]
+    [InlineData("(SELECT 1 AS a) ORDER BY a LIMIT 1 OFFSET 0")]
+    [InlineData("(VALUES (1), (2))")]
+    [InlineData("(TABLE foo)")]
+    [InlineData("(WITH x AS (SELECT 1) SELECT * FROM x)")]
+    public void Validate_ParenthesizedReadShapes_ReturnsNull(string sql)
+    {
+        // A parenthesized head hides its verb inside the parens — the
+        // validator must unwrap and accept read-shaped content rather than
+        // reject every paren-led statement outright.
+        ReadOnlyStatementValidator.Validate(sql).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("(INSERT INTO foo VALUES (1))", "INSERT")]
+    [InlineData("((DELETE FROM foo))", "DELETE")]
+    [InlineData("(WITH x AS (INSERT INTO foo VALUES (1) RETURNING *) SELECT * FROM x)", "INSERT")]
+    [InlineData("(SELECT 1) UNION (DELETE FROM foo RETURNING 1)", "DELETE")]
+    [InlineData("(SELECT 1) UNION ALL DELETE FROM foo", "DELETE")]
+    [InlineData("(SELECT 1) INTERSECT (UPDATE foo SET a = 1 RETURNING a)", "UPDATE")]
+    public void Validate_WriteInsideParenthesizedStatement_IsRejected(string sql, string verb)
+    {
+        // Before parenthesized heads were unwrapped, a statement starting
+        // with '(' carried no readable verb and was waved through — a
+        // fail-open hole in the whitelist. These lock the fail-closed
+        // behavior in.
+        var violation = ReadOnlyStatementValidator.Validate(sql);
+        violation.Should().NotBeNull();
+        violation.Should().Contain(verb);
+    }
+
+    [Theory]
+    [InlineData("(SELECT 1")] // unterminated paren
+    [InlineData("(SELECT 1) INTO foo")] // non-read continuation after the head
+    [InlineData("(SELECT 1) )")] // stray content after the head
+    [InlineData("1")] // no readable verb at all
+    [InlineData("?")]
+    public void Validate_UnreadableStatementShape_IsRejected(string sql)
+    {
+        // The whitelist is fail-closed: a statement whose shape cannot be
+        // read as one of the permitted forms is rejected, never assumed
+        // harmless.
+        ReadOnlyStatementValidator.Validate(sql).Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Validate_DeeplyNestedParens_IsRejectedNotStackOverflow()
+    {
+        // Recursion depth is bounded — a MaxSqlLength-sized run of nested
+        // parens must produce a clean violation, not an uncatchable
+        // StackOverflowException that kills the process.
+        var sql = new string('(', 2000) + "SELECT 1" + new string(')', 2000);
+
+        ReadOnlyStatementValidator.Validate(sql).Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Validate_ModeratelyNestedParens_IsAccepted()
+    {
+        // Realistic nesting stays well under the depth cap.
+        var sql = new string('(', 10) + "SELECT 1" + new string(')', 10);
+
+        ReadOnlyStatementValidator.Validate(sql).Should().BeNull();
+    }
+
+    [Fact]
+    public void Validate_WithOuterBodyParenthesized_IsAccepted()
+    {
+        // PG accepts a parenthesized outer body after the CTE list.
+        ReadOnlyStatementValidator
+            .Validate("WITH x AS (SELECT 1) (SELECT * FROM x)")
+            .Should()
+            .BeNull();
+    }
+
+    [Fact]
+    public void Validate_WithOuterBodyParenthesizedWrite_IsRejected()
+    {
+        var violation = ReadOnlyStatementValidator.Validate(
+            "WITH x AS (SELECT 1) (INSERT INTO foo VALUES (1))"
+        );
+        violation.Should().NotBeNull();
+        violation.Should().Contain("INSERT");
     }
 }
