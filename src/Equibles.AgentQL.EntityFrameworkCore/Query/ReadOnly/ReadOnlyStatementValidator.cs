@@ -69,7 +69,7 @@ internal static class ReadOnlyStatementValidator
 
         foreach (var statement in SplitStatements(sanitizedSql))
         {
-            var violation = ValidateStatement(statement);
+            var violation = ValidateStatement(statement, depth: 0);
             if (violation != null)
                 return violation;
         }
@@ -77,8 +77,18 @@ internal static class ReadOnlyStatementValidator
         return null;
     }
 
-    private static string ValidateStatement(string statement)
+    // Every recursive hop (paren unwrap, set-operation tail, CTE body, WITH
+    // outer body) increments depth. The cap bounds stack usage: without it a
+    // MaxSqlLength-sized run of nested parens recurses thousands of frames
+    // deep and a StackOverflowException kills the process uncatchably. No
+    // legitimate read query nests query heads anywhere near this deep.
+    private const int MaxNestingDepth = 64;
+
+    private static string ValidateStatement(string statement, int depth)
     {
+        if (depth > MaxNestingDepth)
+            return "Statement is nested too deeply";
+
         var pos = SkipWhitespace(statement, 0);
         if (pos >= statement.Length)
             return "Statement is empty";
@@ -95,11 +105,11 @@ internal static class ReadOnlyStatementValidator
                 return "Statement has an unterminated parenthesized query";
 
             var inner = statement.Substring(pos + 1, end - pos - 2);
-            var violation = ValidateStatement(inner);
+            var violation = ValidateStatement(inner, depth + 1);
             if (violation != null)
                 return violation;
 
-            return ValidateParenthesizedTail(statement, end);
+            return ValidateParenthesizedTail(statement, end, depth + 1);
         }
 
         var verb = ReadIdentifier(statement, pos, out var afterVerb);
@@ -112,15 +122,18 @@ internal static class ReadOnlyStatementValidator
         if (!verb.Equals("WITH", StringComparison.OrdinalIgnoreCase))
             return $"Statement '{verb.ToUpperInvariant()}' is not permitted in ReadOnly mode";
 
-        return ValidateWithStatement(statement, afterVerb);
+        return ValidateWithStatement(statement, afterVerb, depth);
     }
 
     // Validates what follows a parenthesized query head. Only two
     // continuations are read-shaped: a set operation whose right-hand side is
     // validated as its own statement, or a trailing clause keyword. Anything
     // else is rejected.
-    private static string ValidateParenthesizedTail(string sql, int pos)
+    private static string ValidateParenthesizedTail(string sql, int pos, int depth)
     {
+        if (depth > MaxNestingDepth)
+            return "Statement is nested too deeply";
+
         pos = SkipWhitespace(sql, pos);
         if (pos >= sql.Length)
             return null;
@@ -142,7 +155,7 @@ internal static class ReadOnlyStatementValidator
             )
                 pos = afterModifier;
 
-            return ValidateStatement(sql.Substring(pos));
+            return ValidateStatement(sql.Substring(pos), depth + 1);
         }
 
         if (TrailingClauseKeywords.Contains(keyword))
@@ -153,7 +166,7 @@ internal static class ReadOnlyStatementValidator
 
     // Walks the CTE definitions of a WITH-led statement, recursively
     // validating each CTE body, then validates the outer body verb.
-    private static string ValidateWithStatement(string sql, int pos)
+    private static string ValidateWithStatement(string sql, int pos, int depth)
     {
         var maybeRecursive = ReadIdentifier(sql, pos, out var afterMaybe);
         if (
@@ -209,7 +222,7 @@ internal static class ReadOnlyStatementValidator
             if (bodyEnd - pos < 2 || sql[bodyEnd - 1] != ')')
                 return "WITH statement is malformed";
             var bodyInner = sql.Substring(pos + 1, bodyEnd - pos - 2);
-            var nestedViolation = ValidateStatement(bodyInner);
+            var nestedViolation = ValidateStatement(bodyInner, depth + 1);
             if (nestedViolation != null)
                 return nestedViolation;
             pos = bodyEnd;
@@ -229,7 +242,7 @@ internal static class ReadOnlyStatementValidator
 
         // The outer body is validated as its own statement — it may itself be
         // a WITH, an allowed read verb, or a parenthesized query.
-        return ValidateStatement(body);
+        return ValidateStatement(body, depth + 1);
     }
 
     // Splits the SQL into statements on top-level ';'. Quoted runs are

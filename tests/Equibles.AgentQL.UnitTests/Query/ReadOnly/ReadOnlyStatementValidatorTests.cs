@@ -289,6 +289,26 @@ public class ReadOnlyStatementValidatorTests
     }
 
     [Fact]
+    public void Validate_DeeplyNestedParens_IsRejectedNotStackOverflow()
+    {
+        // Recursion depth is bounded — a MaxSqlLength-sized run of nested
+        // parens must produce a clean violation, not an uncatchable
+        // StackOverflowException that kills the process.
+        var sql = new string('(', 2000) + "SELECT 1" + new string(')', 2000);
+
+        ReadOnlyStatementValidator.Validate(sql).Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Validate_ModeratelyNestedParens_IsAccepted()
+    {
+        // Realistic nesting stays well under the depth cap.
+        var sql = new string('(', 10) + "SELECT 1" + new string(')', 10);
+
+        ReadOnlyStatementValidator.Validate(sql).Should().BeNull();
+    }
+
+    [Fact]
     public void Validate_WithOuterBodyParenthesized_IsAccepted()
     {
         // PG accepts a parenthesized outer body after the CTE list.
