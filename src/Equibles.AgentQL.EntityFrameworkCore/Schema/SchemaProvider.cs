@@ -25,7 +25,7 @@ public class SchemaProvider<TContext> : ISchemaProvider
     // lifetime instead of every request scope.
     public Task<string> GetSchemaDescription()
     {
-        return _options.SchemaCache.GetOrCreate(BuildSchemaDescription);
+        return _options.SchemaCache.GetOrCreate(typeof(TContext), BuildSchemaDescription);
     }
 
     private async Task<string> BuildSchemaDescription()
